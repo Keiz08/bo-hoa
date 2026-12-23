@@ -1,0 +1,1144 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Bó hoa hạt chi tiết</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+      touch-action: none;
+      font-family: system-ui, -apple-system, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+    #loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+      color: rgb(235, 195, 220);
+      font-size: 16px;
+      letter-spacing: 0.3px;
+      z-index: 20;
+      transition: opacity 0.25s ease;
+    }
+    #loading.hide {
+      opacity: 0;
+      pointer-events: none;
+    }
+    #hud {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: max(16px, env(safe-area-inset-bottom));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      pointer-events: none;
+      z-index: 10;
+    }
+    #hint {
+      color: rgba(190, 190, 210, 0.72);
+      font-size: 12px;
+      text-align: center;
+      padding: 0 12px;
+    }
+    #controls {
+      display: flex;
+      gap: 8px;
+      pointer-events: auto;
+    }
+    #controls button {
+      height: 40px;
+      min-width: 48px;
+      padding: 0 14px;
+      border-radius: 12px;
+      border: 1px solid rgba(140, 140, 175, 0.48);
+      background: rgba(28, 28, 38, 0.78);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      color: #f0f0f8;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    #controls button:active {
+      background: rgba(65, 65, 88, 0.9);
+      transform: scale(0.96);
+    }
+    #btn-reset { min-width: 64px; }
+    #btn-replay { min-width: 82px; }
+  </style>
+</head>
+<body>
+  <div id="loading">Đang tạo ~39.000 hạt hoa...</div>
+  <canvas id="c"></canvas>
+  <div id="hud">
+    <div id="hint">Chụm 2 ngón / Chạm đúp để zoom • Kéo để di chuyển</div>
+    <div id="controls">
+      <button id="btn-minus" aria-label="Thu nhỏ">−</button>
+      <button id="btn-reset">1.0x</button>
+      <button id="btn-plus" aria-label="Phóng to">+</button>
+      <button id="btn-replay">Chạy lại</button>
+    </div>
+  </div>
+
+  <script>
+    // Giảm QUALITY xuống 0.7 nếu mở trên máy quá yếu; tăng 1.15 nếu máy khỏe
+    const QUALITY = 1.0;
+    const SURF_SIZE = 1000;
+    const INTRO_DUR = 4.8;
+    const TAU = Math.PI * 2;
+
+    const canvas = document.getElementById("c");
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const loadingEl = document.getElementById("loading");
+    const hintEl = document.getElementById("hint");
+    const btnReset = document.getElementById("btn-reset");
+
+    let seed = 37;
+    function rand() {
+      seed = (seed + 0x6D2B79F5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    }
+    function randRange(a, b) { return a + (b - a) * rand(); }
+    function gauss(mean = 0, std = 1) {
+      const u1 = Math.max(rand(), 1e-7);
+      const u2 = rand();
+      return mean + Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(TAU * u2) * std;
+    }
+    function clamp(v, lo = 0.0, hi = 1.0) { return v < lo ? lo : (v > hi ? hi : v); }
+    function mix(a, b, t) { return a + (b - a) * t; }
+    function mix3(c1, c2, t) {
+      return [
+        c1[0] + (c2[0] - c1[0]) * t,
+        c1[1] + (c2[1] - c1[1]) * t,
+        c1[2] + (c2[2] - c1[2]) * t,
+      ];
+    }
+    function c255(col) {
+      return [
+        Math.floor(clamp(col[0]) * 255),
+        Math.floor(clamp(col[1]) * 255),
+        Math.floor(clamp(col[2]) * 255),
+      ];
+    }
+    function worldToMaster(wx, wy) {
+      return [
+        (wx + 1.0) * 0.5 * (SURF_SIZE - 1),
+        (1.0 - (wy + 1.0) * 0.5) * (SURF_SIZE - 1),
+      ];
+    }
+    function vCollarY(x) {
+      return -0.25 + 0.52 * Math.pow(Math.min(1.0, Math.abs(x) / 0.82), 0.94);
+    }
+
+    // [spawnT, arrT, invFlt, sx, sy, tx, ty, r, g, b, z, sz, tw]
+    function pushPt(pts, wx, wy, col, z, sz = 2, twinkle = false, scatterScale = 0.34, tBias = 0.0) {
+      const [tx, ty] = worldToMaster(wx, wy);
+      if (tx < 0 || tx >= SURF_SIZE || ty < 0 || ty >= SURF_SIZE) return;
+
+      const ang = randRange(0.0, TAU);
+      const dist = Math.abs(gauss(0.0, scatterScale)) * (SURF_SIZE * 0.42);
+      const sx = tx + Math.cos(ang) * dist;
+      const sy = ty + Math.sin(ang) * dist * 0.85;
+
+      const heightU = clamp((wy + 0.84) / 1.56);
+      const arrT = clamp(0.35 + heightU * 3.85 + randRange(-0.22, 0.22) + tBias, 0.22, INTRO_DUR - 0.05);
+      const fltT = 0.26 + randRange(0.0, 0.14);
+      const spawnT = Math.max(0.0, arrT - fltT);
+      const invFlt = 1.0 / Math.max(0.08, arrT - spawnT);
+
+      const [r, g, b] = c255(col);
+      const zi = Math.floor(clamp(z, 0, 255));
+      pts.push([spawnT, arrT, invFlt, sx, sy, tx, ty, r, g, b, zi, sz, twinkle ? 1 : 0]);
+    }
+
+    // 1. Giấy gói hồng nhiều lớp + viền trắng + đuôi váy xếp ly
+    function addWrappingPaper(pts, q) {
+      const nu = Math.max(20, Math.floor(72 * q));
+      const nv = Math.max(18, Math.floor(44 * q));
+      for (let iu = 0; iu < nu; iu++) {
+        const uBase = -1.0 + 2.0 * (iu / Math.max(1, nu - 1));
+        for (let iv = 0; iv < nv; iv++) {
+          const vBase = iv / Math.max(1, nv - 1);
+          const u = clamp(uBase + randRange(-0.012, 0.012), -1.0, 1.0);
+          const v = clamp(vBase + randRange(-0.010, 0.010), 0.0, 1.0);
+          const hw = 0.130 + 0.690 * Math.pow(v, 0.78);
+          const x = u * hw;
+          const y = -0.37 + v * (0.80 - 0.14 * u * u);
+          const pleat = 0.72 + 0.28 * Math.cos(u * 14.0);
+          const depthFade = 0.36 + 0.50 * v;
+          const edgeGlow = Math.max(0.0, (Math.abs(u) - 0.88) / 0.12);
+          pushPt(
+            pts, x, y,
+            [
+              (0.76 * pleat * depthFade) + 0.24 * edgeGlow,
+              (0.28 * pleat * depthFade) + 0.56 * edgeGlow,
+              (0.50 * pleat * depthFade) + 0.42 * edgeGlow,
+            ],
+            10, v < 0.72 ? 3 : 2, false, 0.30
+          );
+        }
+      }
+
+      // Đuôi váy xếp ly phía dưới nơ
+      const nuS = Math.max(16, Math.floor(44 * q));
+      const nvS = Math.max(14, Math.floor(36 * q));
+      for (let iu = 0; iu < nuS; iu++) {
+        const uBase = -1.0 + 2.0 * (iu / Math.max(1, nuS - 1));
+        for (let iv = 0; iv < nvS; iv++) {
+          const vBase = iv / Math.max(1, nvS - 1);
+          const u = clamp(uBase + randRange(-0.016, 0.016), -1.0, 1.0);
+          const v = clamp(vBase + randRange(-0.012, 0.012), 0.0, 1.0);
+          const hw = 0.258 * (1.0 - v) + 0.130 * v;
+          const x = u * hw;
+          const hem = 0.022 * Math.cos(u * 9.0) * (1.0 - v);
+          const y = -0.80 + v * 0.43 + hem;
+          const pleat = 0.64 + 0.36 * Math.cos(u * 13.5);
+          const rim = (v < 0.06 || Math.abs(u) > 0.93) ? 0.22 : 0.0;
+          const shade = 0.65 + 0.35 * (1.0 - v);
+          pushPt(
+            pts, x, y,
+            [
+              0.93 * pleat * shade + rim,
+              0.46 * pleat * shade + rim * 1.15,
+              0.68 * pleat * shade + rim,
+            ],
+            18, 2, rim > 0.15 && rand() < 0.12
+          );
+        }
+      }
+
+      // Hai cánh giấy gập chữ V phía trước
+      for (const side of [-1.0, 1.0]) {
+        const zWing = side < 0 ? 140 : 145;
+        const nuW = Math.max(20, Math.floor(56 * q));
+        const nvW = Math.max(18, Math.floor(44 * q));
+        for (let iu = 0; iu < nuW; iu++) {
+          const uBase = iu / Math.max(1, nuW - 1);
+          for (let iv = 0; iv < nvW; iv++) {
+            const vBase = iv / Math.max(1, nvW - 1);
+            const u = clamp(uBase + randRange(-0.010, 0.010), 0.0, 1.0);
+            const v = clamp(vBase + randRange(-0.010, 0.010), 0.0, 1.0);
+            const xTop = side * (0.82 * u);
+            const yTop = vCollarY(xTop);
+            const xBot = side * (0.130 * u);
+            const yBot = -0.37 + 0.012 * Math.cos(u * 3.0);
+            const x = mix(xBot, xTop, v);
+            const y = mix(yBot, yTop, v);
+            const pleat = 0.72 + 0.28 * Math.cos(u * 14.0 + v * 2.5);
+            const sheen = 0.68 + 0.32 * Math.sin(v * 2.2);
+            const rib = 0.90 + 0.10 * Math.sin(u * 38.0 + v * 12.0);
+            let col = [
+              0.96 * pleat * sheen * rib,
+              0.50 * pleat * sheen * rib,
+              0.72 * pleat * sheen * rib,
+            ];
+            if (u > 0.78 && v > 0.35) col = mix3(col, [1.0, 0.76, 0.88], (u - 0.78) * 2.2);
+            pushPt(pts, x, y, col, zWing, 2, false, 0.32);
+          }
+        }
+
+        const nRim = Math.max(80, Math.floor(210 * q));
+        for (let i = 0; i < nRim; i++) {
+          const u = i / Math.max(1, nRim - 1);
+          const x = side * (0.82 * u);
+          const y = vCollarY(x) + gauss(0.0, 0.002);
+          pushPt(pts, x, y, [1.0, 0.90, 0.95], zWing + 3, 2, i % 10 === 0);
+          pushPt(pts, x, y - 0.010, [0.98, 0.68, 0.83], zWing + 2, 2);
+        }
+
+        const nSide = Math.max(50, Math.floor(120 * q));
+        for (let i = 0; i < nSide; i++) {
+          const v = i / Math.max(1, nSide - 1);
+          const x = side * mix(0.130, 0.820, v) + gauss(0.0, 0.002);
+          const y = mix(-0.37, vCollarY(side * 0.82), v);
+          pushPt(pts, x, y, [1.0, 0.86, 0.93], zWing + 3, 2, i % 12 === 0);
+        }
+      }
+    }
+
+    // 2. Dải ruy-băng & nơ trắng kem (satin)
+    function addRibbonAndBow(pts, q) {
+      const nx = Math.max(20, Math.floor(46 * q));
+      const ny = Math.max(8, Math.floor(14 * q));
+      for (let ix = 0; ix < nx; ix++) {
+        const u = -1.0 + 2.0 * (ix / Math.max(1, nx - 1));
+        for (let iy = 0; iy < ny; iy++) {
+          const v = -1.0 + 2.0 * (iy / Math.max(1, ny - 1));
+          const x = u * 0.145;
+          const y = -0.37 + v * 0.036 - 0.008 * (u * u);
+          const sheen = 0.78 + 0.22 * (1.0 - Math.abs(v) * 0.7) * Math.cos(u * 2.2);
+          const col = Math.abs(v) > 0.84
+            ? [1.0, 0.96, 0.98]
+            : [0.95 * sheen, 0.87 * sheen, 0.91 * sheen];
+          pushPt(pts, x, y, col, 220, 2, Math.abs(v) > 0.88 && ix % 9 === 0);
+        }
+      }
+
+      const nt = Math.max(20, Math.floor(42 * q));
+      const nr = Math.max(8, Math.floor(14 * q));
+      for (const side of [-1.0, 1.0]) {
+        for (let it = 0; it < nt; it++) {
+          const t = (it / Math.max(1, nt - 1)) * TAU;
+          const s = Math.sin(t), c = Math.cos(t);
+          for (let ir = 0; ir < nr; ir++) {
+            const rho = 0.14 + 0.86 * (ir / Math.max(1, nr - 1));
+            const lx = side * (0.014 + 0.188 * (0.5 - 0.5 * c) * rho);
+            const ly = (0.072 * s * (0.35 + 0.65 * (0.5 - 0.5 * c)) * rho) + Math.abs(lx) * 0.12;
+            const x = lx + gauss(0.0, 0.001);
+            const y = -0.37 + ly + gauss(0.0, 0.001);
+            const crease = 0.62 + 0.38 * Math.abs(s);
+            const col = rho > 0.90
+              ? [1.0, 0.96, 0.98]
+              : [0.96 * crease, 0.88 * crease, 0.92 * crease];
+            pushPt(pts, x, y, col, 232, 2, rho > 0.94 && it % 8 === 0);
+          }
+        }
+      }
+
+      const ns = Math.max(22, Math.floor(48 * q));
+      const nw = Math.max(6, Math.floor(11 * q));
+      for (const side of [-1.0, 1.0]) {
+        for (let is_ = 0; is_ < ns; is_++) {
+          const s = is_ / Math.max(1, ns - 1);
+          const cx = side * (0.025 + 0.138 * Math.pow(s, 1.25) + 0.018 * Math.sin(s * Math.PI));
+          const cy = -0.39 - 0.345 * s;
+          const hw = 0.022 + 0.015 * s;
+          for (let iw = 0; iw < nw; iw++) {
+            const v = -1.0 + 2.0 * (iw / Math.max(1, nw - 1));
+            if (s > 0.88 && Math.abs(v) < (s - 0.88) * 6.5) continue;
+            const x = cx + v * hw;
+            const y = cy + v * 0.006 * side;
+            const shade = 0.72 + 0.28 * (1.0 - s * 0.28) * (0.55 + 0.45 * Math.cos(v * 2.2));
+            const col = Math.abs(v) > 0.80
+              ? [1.0, 0.96, 0.98]
+              : [0.95 * shade, 0.87 * shade, 0.91 * shade];
+            pushPt(pts, x, y, col, 225, 2, Math.abs(v) > 0.84 && is_ % 10 === 0);
+          }
+        }
+      }
+
+      const nkX = Math.max(10, Math.floor(18 * q));
+      const nkY = Math.max(10, Math.floor(16 * q));
+      for (let ix = 0; ix < nkX; ix++) {
+        const u = -1.0 + 2.0 * (ix / Math.max(1, nkX - 1));
+        for (let iy = 0; iy < nkY; iy++) {
+          const v = -1.0 + 2.0 * (iy / Math.max(1, nkY - 1));
+          if (u * u + v * v > 1.15) continue;
+          const x = u * 0.044;
+          const y = -0.37 + v * 0.040;
+          const shade = 0.74 + 0.26 * (1.0 - 0.4 * (u * u + v * v));
+          let col = [0.98 * shade, 0.91 * shade, 0.94 * shade];
+          if (u * u + v * v > 0.85) col = [1.0, 0.97, 0.99];
+          pushPt(pts, x, y, col, 240, 2, v > 0.65 && rand() < 0.14);
+        }
+      }
+    }
+
+    // 3. Nền lá xanh, lá có gân & hoa baby trắng
+    function addLeaf(pts, q, cx, cy, length, width, angle, zBase) {
+      const ca = Math.cos(angle), sa = Math.sin(angle);
+      const nu = Math.max(8, Math.floor(18 * q));
+      const nv = Math.max(5, Math.floor(9 * q));
+      const cDark = [0.07, 0.26, 0.11];
+      const cMid = [0.14, 0.46, 0.20];
+      const cVein = [0.48, 0.74, 0.34];
+      for (let iu = 0; iu < nu; iu++) {
+        const u = iu / Math.max(1, nu - 1);
+        const halfW = width * Math.pow(Math.max(0.0, Math.sin(u * Math.PI)), 0.76) * (1.0 - 0.15 * u);
+        for (let iv = 0; iv < nv; iv++) {
+          const v = -1.0 + 2.0 * (iv / Math.max(1, nv - 1));
+          const lx = u * length, ly = v * halfW;
+          const x = cx + lx * ca - ly * sa;
+          const y = cy + lx * sa + ly * ca;
+          const av = Math.abs(v);
+          let col;
+          if (av < 0.12) {
+            col = mix3(cVein, cMid, u * 0.4);
+          } else if (av > 0.82) {
+            col = mix3(cMid, cVein, 0.45);
+          } else {
+            const herring = 0.5 + 0.5 * Math.sin((u * 14.0 - av * 3.8) * Math.PI);
+            col = mix3(cDark, cMid, clamp(0.35 + 0.55 * herring * (0.5 + 0.5 * u)));
+          }
+          pushPt(pts, x, y, col, zBase + (av < 0.15 ? 1 : 0), 2);
+        }
+      }
+    }
+
+    function addFoliage(pts, q) {
+      const nBed = Math.max(800, Math.floor(2300 * q));
+      for (let i = 0; i < nBed; i++) {
+        const ang = randRange(0.0, TAU);
+        const rad = Math.sqrt(rand());
+        const x = rad * 0.60 * Math.cos(ang);
+        const y = 0.24 + rad * 0.34 * Math.sin(ang);
+        if (y < vCollarY(x) - 0.04) continue;
+        const s = randRange(0.45, 1.15);
+        pushPt(pts, x, y, [0.09 * s, 0.32 * s, 0.14 * s], 25, 3);
+      }
+
+      const leaves = [
+        [-0.52, 0.30, 0.22, 0.075, 2.35, 34],
+        [-0.42, 0.44, 0.20, 0.070, 2.02, 34],
+        [-0.24, 0.52, 0.18, 0.068, 1.72, 33],
+        [-0.08, 0.55, 0.17, 0.065, 1.55, 33],
+        [0.10, 0.55, 0.17, 0.065, 1.38, 33],
+        [0.28, 0.50, 0.19, 0.068, 1.05, 34],
+        [0.44, 0.40, 0.22, 0.075, 0.72, 34],
+        [0.54, 0.28, 0.21, 0.072, 0.35, 34],
+        [-0.62, 0.16, 0.18, 0.065, 2.85, 35],
+        [0.60, 0.14, 0.19, 0.065, -0.05, 35],
+        [-0.32, 0.34, 0.16, 0.060, 2.55, 37],
+        [0.02, 0.31, 0.16, 0.060, 1.95, 37],
+        [0.32, 0.30, 0.16, 0.060, 0.90, 37],
+        [-0.14, 0.02, 0.15, 0.055, 2.65, 38],
+        [0.16, 0.00, 0.15, 0.055, 0.42, 38],
+        [-0.50, 0.08, 0.15, 0.052, 2.25, 36],
+        [0.49, 0.06, 0.15, 0.052, 0.80, 36],
+        [0.00, 0.40, 0.15, 0.055, 1.18, 36],
+      ];
+      for (const [cx, cy, l, w, ang, zb] of leaves) addLeaf(pts, q, cx, cy, l, w, ang, zb);
+
+      const babies = [
+        [-0.48, 0.43], [-0.36, 0.50], [-0.22, 0.56], [-0.04, 0.58],
+        [0.16, 0.56], [0.34, 0.50], [0.48, 0.42], [-0.56, 0.24],
+        [0.56, 0.22], [-0.26, 0.29], [0.04, 0.30], [0.29, 0.32],
+        [-0.35, 0.01], [0.25, -0.04], [-0.13, -0.08], [0.08, -0.09],
+        [-0.01, 0.22], [0.42, 0.21],
+      ];
+      const nDot = Math.max(12, Math.floor(24 * q));
+      for (const [bx, by] of babies) {
+        for (let i = 0; i < nDot; i++) {
+          const a = randRange(0.0, TAU);
+          const rad = randRange(0.0, 0.042);
+          const c = randRange(0.84, 1.0);
+          pushPt(pts, bx + Math.cos(a) * rad, by + Math.sin(a) * rad, [c, c * 0.98, c * 0.92], 44, 2, rand() < 0.16);
+        }
+      }
+    }
+
+    // 4. Hoa hồng xếp lớp xoắn ốc đồng tâm
+    function addDetailedRose(pts, q, cx, cy, rMax, coreCol, midCol, rimCol, zBase, nRings = 6) {
+      const rotSeed = randRange(0.0, TAU);
+      const darkCore = [coreCol[0] * 0.58, coreCol[1] * 0.58, coreCol[2] * 0.58];
+      for (let rIdx = 0; rIdx < nRings; rIdx++) {
+        const ringT = rIdx / Math.max(1, nRings - 1);
+        const rRing = rMax * (0.19 + 0.81 * Math.pow(ringT, 0.92));
+        const nPetals = Math.floor(4 + rIdx * 1.15);
+        const ringOffset = rotSeed + rIdx * 0.72;
+        const halfA = (Math.PI / nPetals) * 1.16;
+        const zRing = zBase + Math.floor((1.0 - ringT) * 20);
+        const nU = Math.max(3, Math.floor((ringT < 0.4 ? 4 : 5) * q));
+        const nV = Math.max(5, Math.floor((6 + 4 * ringT) * q));
+
+        for (let pIdx = 0; pIdx < nPetals; pIdx++) {
+          const baseAng = ringOffset + pIdx * (TAU / nPetals);
+          const zp = zRing + (pIdx % 2);
+          for (let iu = 0; iu < nU; iu++) {
+            const u = iu / Math.max(1, nU - 1);
+            for (let iv = 0; iv < nV; iv++) {
+              const v = -1.0 + 2.0 * (iv / Math.max(1, nV - 1));
+              const ang = baseAng + v * halfA * (0.55 + 0.45 * u) + (1.0 - ringT) * 0.28 * (1.0 - u);
+              const arch = Math.max(0.0, Math.cos(v * Math.PI * 0.5));
+              const tip = 0.08 * Math.pow(arch, 4);
+              const rInner = rRing * (rIdx > 0 ? 0.48 : 0.06);
+              const rOuter = rRing * (0.94 + 0.14 * Math.pow(arch, 0.72) + tip);
+              const rad = mix(rInner, rOuter, u);
+
+              const x = cx + rad * Math.cos(ang) + gauss(0.0, 0.0012);
+              const y = cy + rad * Math.sin(ang) * 0.91 + gauss(0.0, 0.0012);
+
+              let col;
+              if (u < 0.26) {
+                col = mix3(darkCore, coreCol, u / 0.26);
+              } else if (u > 0.86) {
+                col = mix3(midCol, rimCol, (u - 0.86) / 0.14);
+              } else {
+                const tBody = (u - 0.26) / 0.60;
+                col = mix3(coreCol, midCol, clamp(tBody * 0.78 + arch * 0.22));
+              }
+              const boost = 0.82 + 0.22 * ringT;
+              col = [col[0] * boost, col[1] * boost, col[2] * boost];
+              const isRim = u >= 0.92 && arch > 0.45;
+              pushPt(pts, x, y, col, zp, 2, isRim && rand() < 0.06);
+            }
+          }
+        }
+      }
+    }
+
+    // 5. Hoa ly Stargazer (viền trắng, chấm nâu đỏ, 6 nhị cong)
+    function addStargazerLily(pts, q, cx, cy, rMax, rot, sy, zBase) {
+      const cThroat = [0.76, 0.96, 0.20];
+      const cYellow = [0.98, 0.95, 0.36];
+      const cPink = [0.96, 0.13, 0.49];
+      const cDeep = [0.72, 0.06, 0.30];
+      const cWhite = [1.0, 0.95, 0.98];
+      const cSpot = [0.34, 0.03, 0.14];
+
+      const nU = Math.max(14, Math.floor((20 + rMax * 36) * q));
+      const nV = Math.max(9, Math.floor((11 + rMax * 20) * q));
+
+      for (let k = 0; k < 6; k++) {
+        const ang = rot + k * (TAU / 6.0) + randRange(-0.04, 0.04);
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        const zPetal = zBase + (k % 2);
+
+        for (let iu = 0; iu < nU; iu++) {
+          const u = iu / Math.max(1, nU - 1);
+          const halfW = rMax * 0.28 * Math.pow(Math.max(0.0, Math.sin(u * Math.PI)), 0.72) * (1.0 - 0.14 * u);
+          for (let iv = 0; iv < nV; iv++) {
+            const v = -1.0 + 2.0 * (iv / Math.max(1, nV - 1));
+            const av = Math.abs(v);
+            const lx = u * rMax;
+            let ly = v * halfW;
+            if (av > 0.72 && u > 0.10 && u < 0.95) {
+              ly += (v >= 0 ? 1.0 : -1.0) * rMax * 0.012 * Math.sin(u * 15.0 + k * 1.7);
+            }
+            const x = cx + lx * ca - ly * sa;
+            const y = cy + (lx * sa + ly * ca) * sy;
+
+            let col;
+            if (av >= 0.81 || u >= 0.92) {
+              col = cWhite;
+            } else if (u < 0.20) {
+              col = mix3(cThroat, cYellow, u / 0.20);
+            } else if (u < 0.33) {
+              col = mix3(cYellow, cPink, (u - 0.20) / 0.13);
+            } else {
+              const rib = 0.88 + 0.14 * Math.cos(v * Math.PI * 5.0);
+              let baseC = mix3(cDeep, cPink, clamp(u * 1.15 - 0.15));
+              if (av < 0.09) baseC = mix3(u < 0.48 ? cYellow : cWhite, baseC, 0.48);
+              else if (av > 0.72) baseC = mix3(baseC, cWhite, (av - 0.72) / 0.10);
+              col = [baseC[0] * rib, baseC[1] * rib, baseC[2] * rib];
+            }
+            const tw = (av >= 0.85 || u >= 0.94) && rand() < 0.05;
+            pushPt(pts, x, y, col, zPetal, 2, tw);
+          }
+        }
+
+        const nSpots = Math.max(8, Math.floor(18 * q));
+        for (let i = 0; i < nSpots; i++) {
+          const su = randRange(0.18, 0.72);
+          const sv = randRange(-0.62, 0.62);
+          const halfW = rMax * 0.28 * Math.pow(Math.max(0.0, Math.sin(su * Math.PI)), 0.72) * (1.0 - 0.14 * su);
+          const lx = su * rMax, ly = sv * halfW;
+          pushPt(pts, cx + lx * ca - ly * sa, cy + (lx * sa + ly * ca) * sy, cSpot, zPetal + 2, 2);
+        }
+      }
+
+      const zStamen = zBase + 18;
+      for (let k = 0; k < 6; k++) {
+        const ang = rot + (k + 0.5) * (TAU / 6.0) + randRange(-0.08, 0.08);
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        const filLen = rMax * randRange(0.32, 0.40);
+        const nFil = Math.max(8, Math.floor(14 * q));
+        for (let i = 0; i < nFil; i++) {
+          const t = i / Math.max(1, nFil - 1);
+          const lx = t * filLen;
+          const ly = Math.sin(t * Math.PI) * rMax * 0.045 * (k % 2 === 0 ? 1.0 : -1.0);
+          pushPt(
+            pts,
+            cx + lx * ca - ly * sa,
+            cy + (lx * sa + ly * ca) * sy,
+            mix3([0.88, 0.96, 0.62], [1.0, 0.94, 0.90], t),
+            zStamen, 2
+          );
+        }
+
+        const ax = cx + filLen * ca;
+        const ay = cy + filLen * sa * sy;
+        const perpX = -sa, perpY = ca;
+        const nAn = Math.max(10, Math.floor(18 * q));
+        for (let i = 0; i < nAn; i++) {
+          const aT = randRange(0.0, TAU);
+          const rho = Math.sqrt(rand());
+          const lx = Math.cos(aT) * rho * rMax * 0.048;
+          const ly = Math.sin(aT) * rho * rMax * 0.018;
+          pushPt(
+            pts,
+            ax + lx * perpX + ly * ca,
+            ay + (lx * perpY + ly * sa) * sy,
+            mix3([0.86, 0.28, 0.06], [1.0, 0.72, 0.24], rand()),
+            zStamen + 2, 2, rand() < 0.14
+          );
+        }
+      }
+      pushPt(pts, cx, cy, [1.0, 0.98, 0.72], zStamen + 4, 3, true);
+    }
+
+    function buildBouquet(q) {
+      const pts = [];
+      addWrappingPaper(pts, q);
+      addFoliage(pts, q);
+
+      const roses = [
+        [0.02, 0.55, 0.135, [0.42, 0.10, 0.18], [0.90, 0.42, 0.54], [1.0, 0.84, 0.89], 50, 5],
+        [-0.34, 0.44, 0.150, [0.38, 0.09, 0.16], [0.86, 0.36, 0.48], [1.0, 0.78, 0.85], 55, 5],
+        [0.29, 0.48, 0.145, [0.40, 0.10, 0.18], [0.92, 0.40, 0.52], [1.0, 0.82, 0.88], 58, 5],
+        [-0.56, 0.27, 0.140, [0.38, 0.08, 0.14], [0.90, 0.38, 0.48], [1.0, 0.76, 0.82], 62, 5],
+        [0.53, 0.27, 0.155, [0.38, 0.30, 0.12], [0.86, 0.77, 0.46], [1.0, 0.96, 0.78], 66, 6],
+        [-0.13, 0.40, 0.195, [0.36, 0.07, 0.14], [0.90, 0.36, 0.48], [1.0, 0.82, 0.88], 82, 7],
+        [0.20, 0.38, 0.165, [0.40, 0.09, 0.16], [0.95, 0.44, 0.54], [1.0, 0.84, 0.88], 74, 6],
+        [0.48, 0.12, 0.125, [0.34, 0.06, 0.12], [0.84, 0.30, 0.42], [0.98, 0.72, 0.80], 70, 5],
+        [-0.46, 0.04, 0.110, [0.34, 0.28, 0.10], [0.82, 0.74, 0.44], [0.98, 0.92, 0.74], 68, 5],
+        [-0.21, 0.16, 0.175, [0.34, 0.27, 0.10], [0.86, 0.78, 0.45], [1.0, 0.96, 0.78], 96, 7],
+        [-0.02, -0.02, 0.148, [0.38, 0.08, 0.12], [0.93, 0.38, 0.42], [1.0, 0.78, 0.76], 108, 6],
+      ];
+      for (const [cx, cy, r, cCore, cMid, cRim, zb, rings] of roses) {
+        addDetailedRose(pts, q, cx, cy, r, cCore, cMid, cRim, zb, rings);
+      }
+
+      addStargazerLily(pts, q, -0.43, 0.10, 0.215, 0.55, 0.92, 160);
+      addStargazerLily(pts, q, 0.43, 0.02, 0.185, -0.25, 0.88, 162);
+      addStargazerLily(pts, q, 0.16, 0.17, 0.268, 0.26, 0.96, 178);
+
+      addRibbonAndBow(pts, q);
+      pts.sort((a, b) => a[0] - b[0]);
+      return pts;
+    }
+
+    // 6. Bướm xanh Morpho chi tiết
+    function buildButterfly(nWing = 380) {
+      const bPts = [];
+      for (const side of [-1.0, 1.0]) {
+        const foreN = Math.floor(nWing / 2);
+        for (let i = 0; i < foreN; i++) {
+          const ang = randRange(-0.18, 1.38);
+          const maxR = 0.098 * (0.48 + 0.52 * Math.sin(ang * 1.15));
+          const rho = Math.sqrt(rand());
+          const rad = rho * maxR;
+          const lx = side * (0.008 + rad * Math.cos(ang * 0.82));
+          const ly = 0.005 + rad * Math.sin(ang * 0.82) * 0.96;
+          let col;
+          if (rho > 0.88) col = rand() > 0.2 ? "rgb(28,86,255)" : "rgb(210,248,255)";
+          else if (rho < 0.32) col = "rgb(150,242,255)";
+          else {
+            const k = (rho - 0.32) / 0.56;
+            col = `rgb(${Math.floor(mix(120, 18, k))},${Math.floor(mix(235, 162, k))},255)`;
+          }
+          bPts.push([lx, ly, col, rho < 0.82 ? 3 : 2]);
+        }
+
+        const hindN = Math.floor(nWing * 0.36);
+        for (let i = 0; i < hindN; i++) {
+          const ang = randRange(-1.35, -0.05);
+          const maxR = 0.072 * (0.55 + 0.45 * Math.cos((ang + 0.72) * 1.8));
+          const rho = Math.sqrt(rand());
+          const rad = rho * maxR;
+          const lx = side * (0.007 + rad * Math.cos(ang * 0.86));
+          const ly = -0.005 + rad * Math.sin(ang * 0.86);
+          let col;
+          if (rho > 0.88) col = rand() > 0.2 ? "rgb(22,68,240)" : "rgb(190,242,255)";
+          else {
+            const k = clamp(rho / 0.88);
+            col = `rgb(${Math.floor(mix(110, 20, k))},${Math.floor(mix(225, 150, k))},255)`;
+          }
+          bPts.push([lx, ly, col, rho < 0.82 ? 3 : 2]);
+        }
+
+        for (let i = 0; i < 10; i++) {
+          const s = i / 9.0;
+          bPts.push([side * (0.004 + 0.022 * s), 0.020 + 0.036 * s + 0.008 * Math.sin(s * Math.PI), "rgb(140,225,255)", 2]);
+        }
+      }
+      for (let i = 0; i < 18; i++) {
+        const s = -1.0 + 2.0 * (i / 17.0);
+        bPts.push([0.0, s * 0.036, "rgb(10,50,150)", 3]);
+      }
+      return bPts;
+    }
+
+    function introButterflyPos(t) {
+      if (t < INTRO_DUR) {
+        const waypoints = [
+          [0.00, -0.92, -0.78],
+          [0.90, -0.22, -0.52],
+          [1.85, 0.62, -0.18],
+          [2.85, 0.70, 0.26],
+          [3.75, 0.05, 0.52],
+          [INTRO_DUR, -0.62, 0.24],
+        ];
+        for (let i = 0; i < waypoints.length - 1; i++) {
+          const [t0, x0, y0] = waypoints[i];
+          const [t1, x1, y1] = waypoints[i + 1];
+          if (t <= t1) {
+            const u = clamp((t - t0) / Math.max(1e-5, t1 - t0));
+            const s = u * u * (3.0 - 2.0 * u);
+            return [mix(x0, x1, s), mix(y0, y1, s)];
+          }
+        }
+      }
+      const u = t - INTRO_DUR;
+      return [
+        -0.62 * Math.cos(u * 0.72) + 0.14 * Math.sin(u * 1.44),
+        0.24 * Math.cos(u * 0.55) + 0.28 * Math.sin(u * 0.90),
+      ];
+    }
+
+    // Offscreen master surface + z-buffer + bloom surface
+    const masterCanvas = document.createElement("canvas");
+    masterCanvas.width = SURF_SIZE;
+    masterCanvas.height = SURF_SIZE;
+    const mCtx = masterCanvas.getContext("2d");
+    const imgData = mCtx.createImageData(SURF_SIZE, SURF_SIZE);
+    const pix = imgData.data;
+    const zbuf = new Uint8Array(SURF_SIZE * SURF_SIZE);
+
+    const bloomCanvas = document.createElement("canvas");
+    bloomCanvas.width = SURF_SIZE;
+    bloomCanvas.height = SURF_SIZE;
+    const bloomCtx = bloomCanvas.getContext("2d");
+
+    const smallCanvas = document.createElement("canvas");
+    smallCanvas.width = Math.max(32, Math.floor(SURF_SIZE / 6));
+    smallCanvas.height = smallCanvas.width;
+    const smallCtx = smallCanvas.getContext("2d");
+
+    const tinyCanvas = document.createElement("canvas");
+    tinyCanvas.width = Math.max(24, Math.floor(SURF_SIZE / 12));
+    tinyCanvas.height = tinyCanvas.width;
+    const tinyCtx = tinyCanvas.getContext("2d");
+
+    function clearMaster() {
+      zbuf.fill(0);
+      for (let i = 0; i < pix.length; i += 4) {
+        pix[i] = 0;
+        pix[i + 1] = 0;
+        pix[i + 2] = 0;
+        pix[i + 3] = 255;
+      }
+      mCtx.putImageData(imgData, 0, 0);
+    }
+
+    function stampDot(ix, iy, r, g, b, z, sz) {
+      if (ix < 0 || iy < 0 || ix >= SURF_SIZE || iy >= SURF_SIZE) return false;
+      let won = false;
+      for (let dy = 0; dy < sz; dy++) {
+        const py = iy + dy;
+        if (py >= SURF_SIZE) break;
+        const row = py * SURF_SIZE;
+        for (let dx = 0; dx < sz; dx++) {
+          const px = ix + dx;
+          if (px >= SURF_SIZE) break;
+          const idx = row + px;
+          if (z >= zbuf[idx]) {
+            zbuf[idx] = z;
+            const p4 = idx * 4;
+            pix[p4] = r;
+            pix[p4 + 1] = g;
+            pix[p4 + 2] = b;
+            pix[p4 + 3] = 255;
+            won = true;
+          }
+        }
+      }
+      return won;
+    }
+
+    function makeBloom() {
+      smallCtx.clearRect(0, 0, smallCanvas.width, smallCanvas.height);
+      smallCtx.imageSmoothingEnabled = true;
+      smallCtx.drawImage(masterCanvas, 0, 0, smallCanvas.width, smallCanvas.height);
+
+      tinyCtx.clearRect(0, 0, tinyCanvas.width, tinyCanvas.height);
+      tinyCtx.imageSmoothingEnabled = true;
+      tinyCtx.drawImage(smallCanvas, 0, 0, tinyCanvas.width, tinyCanvas.height);
+
+      bloomCtx.globalCompositeOperation = "source-over";
+      bloomCtx.globalAlpha = 1.0;
+      bloomCtx.drawImage(masterCanvas, 0, 0);
+
+      bloomCtx.globalCompositeOperation = "lighter";
+      bloomCtx.imageSmoothingEnabled = true;
+      bloomCtx.globalAlpha = 0.28;
+      bloomCtx.drawImage(smallCanvas, 0, 0, SURF_SIZE, SURF_SIZE);
+      bloomCtx.globalAlpha = 0.12;
+      bloomCtx.drawImage(tinyCanvas, 0, 0, SURF_SIZE, SURF_SIZE);
+
+      bloomCtx.globalCompositeOperation = "source-over";
+      bloomCtx.globalAlpha = 1.0;
+    }
+
+    // Màn hình & camera
+    let W = 1, H = 1, dpr = 1, baseScale = 1;
+    function centerY() { return H * 0.47; }
+    function resize() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      W = window.innerWidth;
+      H = window.innerHeight;
+      canvas.width = Math.floor(W * dpr);
+      canvas.height = Math.floor(H * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      baseScale = Math.min(W, H) * 0.98 / SURF_SIZE;
+    }
+    window.addEventListener("resize", resize);
+    resize();
+
+    let zoom = 1.0;
+    let camX = SURF_SIZE * 0.5;
+    let camY = SURF_SIZE * 0.5;
+    function updateZoomLabel() { btnReset.textContent = `${zoom.toFixed(1)}x`; }
+    function clampCam() {
+      const pad = 90.0;
+      camX = clamp(camX, pad, SURF_SIZE - pad);
+      camY = clamp(camY, pad, SURF_SIZE - pad);
+    }
+
+    let pts = [], total = 0, butterfly = [];
+    let active = [], twinkles = [], trail = [];
+    let nextIdx = 0, bloomDone = false, lastTrailT = -1.0;
+    let startTime = 0, ready = false;
+
+    function resetAnim() {
+      clearMaster();
+      active = [];
+      twinkles = [];
+      trail = [];
+      nextIdx = 0;
+      bloomDone = false;
+      lastTrailT = -1.0;
+      startTime = performance.now();
+    }
+
+    // Điều khiển nút bấm
+    document.getElementById("btn-minus").addEventListener("click", () => {
+      zoom = clamp(zoom / 1.35, 1.0, 5.5);
+      updateZoomLabel();
+    });
+    document.getElementById("btn-plus").addEventListener("click", () => {
+      zoom = clamp(zoom * 1.35, 1.0, 5.5);
+      updateZoomLabel();
+    });
+    btnReset.addEventListener("click", () => {
+      zoom = 1.0;
+      camX = SURF_SIZE * 0.5;
+      camY = SURF_SIZE * 0.5;
+      updateZoomLabel();
+    });
+    document.getElementById("btn-replay").addEventListener("click", resetAnim);
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "r" || e.key === "R") resetAnim();
+    });
+
+    // Thao tác cảm ứng (chụm 2 ngón zoom, kéo 1 ngón pan, chạm đúp zoom nhanh)
+    let lastX = 0, lastY = 0, lastPinchDist = null, wasPinching = false;
+    let lastTapMs = 0, lastTapX = 0, lastTapY = 0, lastTouchMs = 0;
+    let dragging = false;
+
+    function handleDoubleTap(px, py) {
+      const curScale = baseScale * zoom;
+      if (zoom < 1.8) {
+        camX = camX + (px - W * 0.5) / curScale;
+        camY = camY + (py - centerY()) / curScale;
+        zoom = 2.8;
+        clampCam();
+      } else {
+        zoom = 1.0;
+        camX = SURF_SIZE * 0.5;
+        camY = SURF_SIZE * 0.5;
+      }
+      updateZoomLabel();
+    }
+
+    canvas.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      lastTouchMs = performance.now();
+      if (e.touches.length === 1) {
+        const tx = e.touches[0].clientX, ty = e.touches[0].clientY;
+        lastX = tx; lastY = ty;
+        lastPinchDist = null;
+        wasPinching = false;
+        const now = performance.now();
+        if (now - lastTapMs < 330 && Math.hypot(tx - lastTapX, ty - lastTapY) < 42) {
+          handleDoubleTap(tx, ty);
+          lastTapMs = 0;
+        } else {
+          lastTapMs = now;
+          lastTapX = tx; lastTapY = ty;
+        }
+      } else if (e.touches.length === 2) {
+        wasPinching = true;
+        lastTapMs = 0;
+        lastPinchDist = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+      }
+    }, { passive: false });
+
+    canvas.addEventListener("touchmove", (e) => {
+      e.preventDefault();
+      if (e.touches.length === 1 && !wasPinching) {
+        const tx = e.touches[0].clientX, ty = e.touches[0].clientY;
+        const curScale = baseScale * zoom;
+        camX -= (tx - lastX) / curScale;
+        camY -= (ty - lastY) / curScale;
+        clampCam();
+        lastX = tx; lastY = ty;
+      } else if (e.touches.length === 2) {
+        const t0 = e.touches[0], t1 = e.touches[1];
+        const d = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+        const midX = (t0.clientX + t1.clientX) * 0.5;
+        const midY = (t0.clientY + t1.clientY) * 0.5;
+        if (lastPinchDist !== null && lastPinchDist > 0) {
+          const oldScale = baseScale * zoom;
+          const wx = camX + (midX - W * 0.5) / oldScale;
+          const wy = camY + (midY - centerY()) / oldScale;
+          zoom = clamp(zoom * (d / lastPinchDist), 1.0, 5.5);
+          const newScale = baseScale * zoom;
+          camX = wx - (midX - W * 0.5) / newScale;
+          camY = wy - (midY - centerY()) / newScale;
+          clampCam();
+          updateZoomLabel();
+        }
+        lastPinchDist = d;
+      }
+    }, { passive: false });
+
+    canvas.addEventListener("touchend", (e) => {
+      if (e.touches.length === 1) {
+        lastX = e.touches[0].clientX;
+        lastY = e.touches[0].clientY;
+        lastPinchDist = null;
+      } else if (e.touches.length === 0) {
+        lastPinchDist = null;
+        wasPinching = false;
+      }
+    });
+    canvas.addEventListener("touchcancel", () => {
+      lastPinchDist = null;
+      wasPinching = false;
+    });
+
+    // Chuột & con lăn trên máy tính
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const oldScale = baseScale * zoom;
+      const wx = camX + (e.clientX - W * 0.5) / oldScale;
+      const wy = camY + (e.clientY - centerY()) / oldScale;
+      zoom = clamp(zoom * (e.deltaY < 0 ? 1.18 : 1.0 / 1.18), 1.0, 5.5);
+      const newScale = baseScale * zoom;
+      camX = wx - (e.clientX - W * 0.5) / newScale;
+      camY = wy - (e.clientY - centerY()) / newScale;
+      clampCam();
+      updateZoomLabel();
+    }, { passive: false });
+
+    canvas.addEventListener("mousedown", (e) => {
+      if (performance.now() - lastTouchMs < 500) return;
+      dragging = true;
+      lastX = e.clientX; lastY = e.clientY;
+      const now = performance.now();
+      if (now - lastTapMs < 330 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 20) {
+        handleDoubleTap(e.clientX, e.clientY);
+        lastTapMs = 0;
+      } else {
+        lastTapMs = now;
+        lastTapX = e.clientX; lastTapY = e.clientY;
+      }
+    });
+    window.addEventListener("mouseup", () => { dragging = false; });
+    window.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      const curScale = baseScale * zoom;
+      camX -= (e.clientX - lastX) / curScale;
+      camY -= (e.clientY - lastY) / curScale;
+      clampCam();
+      lastX = e.clientX; lastY = e.clientY;
+    });
+
+    function draw(now) {
+      if (!ready) return;
+      const t = (now - startTime) / 1000.0;
+      const curScale = baseScale * zoom;
+      const hwScr = W * 0.5;
+      const hhScr = centerY();
+
+      while (nextIdx < total && pts[nextIdx][0] <= t) {
+        active.push(pts[nextIdx]);
+        nextIdx++;
+      }
+
+      let dirty = false;
+      const stillActive = [];
+      for (let i = 0; i < active.length; i++) {
+        const item = active[i];
+        if (t >= item[1]) {
+          const won = stampDot(Math.floor(item[5]), Math.floor(item[6]), item[7], item[8], item[9], item[10], item[11]);
+          dirty = true;
+          if (won && item[12] && twinkles.length < 220) {
+            twinkles.push([item[5], item[6], item[7], item[8], item[9], randRange(0.0, TAU), randRange(2.5, 5.2)]);
+          }
+        } else {
+          stillActive.push(item);
+        }
+      }
+      active = stillActive;
+      if (dirty) mCtx.putImageData(imgData, 0, 0);
+
+      if (!bloomDone && nextIdx >= total && active.length === 0) {
+        makeBloom();
+        bloomDone = true;
+      }
+
+      // Vẽ nền & bó hoa sắc nét
+      ctx.globalCompositeOperation = "source-over";
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, W, H);
+
+      const src = bloomDone ? bloomCanvas : masterCanvas;
+      const halfW = hwScr / curScale;
+      const halfH = Math.max(hhScr, H - hhScr) / curScale;
+      const sx0 = Math.max(0, Math.floor(camX - halfW));
+      const sy0 = Math.max(0, Math.floor(camY - halfH));
+      const sx1 = Math.min(SURF_SIZE, Math.ceil(camX + halfW));
+      const sy1 = Math.min(SURF_SIZE, Math.ceil(camY + halfH));
+
+      if (sx1 > sx0 && sy1 > sy0) {
+        ctx.imageSmoothingEnabled = zoom < 2.2;
+        ctx.drawImage(
+          src,
+          sx0, sy0, sx1 - sx0, sy1 - sy0,
+          (sx0 - camX) * curScale + hwScr,
+          (sy0 - camY) * curScale + hhScr,
+          (sx1 - sx0) * curScale,
+          (sy1 - sy0) * curScale
+        );
+      }
+
+      // Vẽ các hạt đang bay tụ lại
+      if (active.length > 0) {
+        const flySz = Math.max(2, Math.floor(2.2 * curScale));
+        for (let i = 0; i < active.length; i++) {
+          const item = active[i];
+          const p = (t - item[0]) * item[2];
+          if (p < 0.0) continue;
+          const inv = 1.0 - p;
+          const ease = 1.0 - inv * inv * inv;
+          const px = item[3] + (item[5] - item[3]) * ease + Math.sin(t * 4.0 + item[6] * 0.02) * 6.0 * inv;
+          const py = item[4] + (item[6] - item[4]) * ease;
+          const vx = (px - camX) * curScale + hwScr;
+          const vy = (py - camY) * curScale + hhScr;
+          if (vx >= -flySz && vx < W && vy >= -flySz && vy < H) {
+            const bright = 0.25 + 0.75 * ease;
+            ctx.fillStyle = `rgb(${Math.floor(item[7] * bright)},${Math.floor(item[8] * bright)},${Math.floor(item[9] * bright)})`;
+            ctx.fillRect(vx, vy, flySz, flySz);
+          }
+        }
+      }
+
+      // Hiệu ứng lấp lánh trên viền cánh hoa, nhụy & nơ
+      if (twinkles.length > 0) {
+        const twSz = Math.max(2, Math.floor(2.4 * curScale));
+        for (let i = 0; i < twinkles.length; i++) {
+          const tw = twinkles[i];
+          const pulse = Math.sin(t * tw[6] + tw[5]);
+          if (pulse > 0.58) {
+            const vx = (tw[0] - camX) * curScale + hwScr;
+            const vy = (tw[1] - camY) * curScale + hhScr;
+            if (vx >= -twSz && vx < W && vy >= -twSz && vy < H) {
+              const k = (pulse - 0.58) / 0.42;
+              const r = Math.min(255, Math.floor(tw[2] + (255 - tw[2]) * k));
+              const g = Math.min(255, Math.floor(tw[3] + (255 - tw[3]) * k));
+              const b = Math.min(255, Math.floor(tw[4] + (255 - tw[4]) * k));
+              ctx.fillStyle = `rgb(${r},${g},${b})`;
+              ctx.fillRect(vx, vy, twSz, twSz);
+            }
+          }
+        }
+      }
+
+      // Quỹ đạo & bụi sáng bướm xanh Morpho
+      const [bx, by] = introButterflyPos(t);
+      const [bxPrev] = introButterflyPos(Math.max(0.0, t - 0.05));
+      const bank = clamp((bx - bxPrev) * 5.2, -0.42, 0.42);
+      const cb = Math.cos(bank), sb = Math.sin(bank);
+      const [bmx, bmy] = worldToMaster(bx, by);
+
+      if (t - lastTrailT >= 0.025) {
+        lastTrailT = t;
+        for (let i = 0; i < 3; i++) {
+          trail.push([bmx + gauss(0.0, 12.0), bmy + gauss(0.0, 10.0), t, randRange(0.65, 1.0)]);
+        }
+        if (trail.length > 130) trail.splice(0, trail.length - 130);
+      }
+
+      const newTrail = [];
+      const trSz = Math.max(2, Math.floor(2.3 * curScale));
+      ctx.globalCompositeOperation = "lighter";
+      for (let i = 0; i < trail.length; i++) {
+        const item = trail[i];
+        const age = t - item[2];
+        if (age < 0.85) {
+          newTrail.push(item);
+          const fade = (1.0 - age / 0.85) * item[3];
+          const py = item[1] + age * 15.0;
+          const vx = (item[0] - camX) * curScale + hwScr;
+          const vy = (py - camY) * curScale + hhScr;
+          if (vx >= -trSz && vx < W && vy >= -trSz && vy < H) {
+            ctx.fillStyle = `rgba(70,195,255,${fade.toFixed(3)})`;
+            ctx.fillRect(vx, vy, trSz, trSz);
+          }
+        }
+      }
+      trail = newTrail;
+
+      ctx.globalCompositeOperation = "source-over";
+      const flap = 0.22 + 0.78 * Math.abs(Math.sin(t * 9.5));
+      const bScale = SURF_SIZE * 0.5;
+      for (let i = 0; i < butterfly.length; i++) {
+        const [lx, ly, col, bsz] = butterfly[i];
+        const wxB = lx * flap;
+        const rx = wxB * cb - ly * sb;
+        const ry = wxB * sb + ly * cb;
+        const pmx = bmx + rx * bScale;
+        const pmy = bmy - ry * bScale;
+        const vx = (pmx - camX) * curScale + hwScr;
+        const vy = (pmy - camY) * curScale + hhScr;
+        if (vx >= -6 && vx < W && vy >= -6 && vy < H) {
+          const ds = Math.max(2, Math.floor(bsz * curScale * 0.9));
+          ctx.fillStyle = col;
+          ctx.fillRect(vx, vy, ds, ds);
+        }
+      }
+
+      requestAnimationFrame(draw);
+    }
+
+    // Khởi tạo dữ liệu hạt sau khi painted màn hình loading
+    setTimeout(() => {
+      pts = buildBouquet(QUALITY);
+      total = pts.length;
+      butterfly = buildButterfly(Math.max(180, Math.floor(380 * Math.min(1.2, QUALITY))));
+      hintEl.textContent = `Chụm 2 ngón / Chạm đúp để zoom • Kéo để di chuyển • ${total.toLocaleString("vi-VN")} hạt`;
+      resetAnim();
+      ready = true;
+      loadingEl.classList.add("hide");
+      requestAnimationFrame(draw);
+    }, 30);
+  </script>
+</body>
+</html>
